@@ -1,0 +1,36 @@
+name: Build APK
+on:
+  push:
+    branches: [disco]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Build
+        run: gradle assembleRelease --no-daemon
+      - name: Rename
+        run: cp app/build/outputs/apk/release/app-release.apk LampuDisko.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LampuDisko-apk
+          path: LampuDisko.apk
+      - name: Simpan APK ke branch disco-apk
+        run: |
+          mkdir out && cp LampuDisko.apk out/ && cd out
+          git init -q -b disco-apk
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          git add LampuDisko.apk
+          git commit -q -m "APK dari ${GITHUB_SHA::7}"
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${GITHUB_REPOSITORY}.git" disco-apk
