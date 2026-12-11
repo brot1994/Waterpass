@@ -1,0 +1,22 @@
+name: tts
+on:
+  push:
+    branches: [tts]
+permissions:
+  contents: write
+jobs:
+  tts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install edge-tts
+      - run: |
+          edge-tts --voice id-ID-GadisNeural --text "$(cat teks.txt)" --write-media Pembukaan_MC_Gadis.mp3
+          edge-tts --voice id-ID-GadisNeural --rate=-8% --text "$(cat teks.txt)" --write-media Pembukaan_MC_Gadis_pelan.mp3
+      - run: |
+          git config user.name "github-actions"; git config user.email "actions@github.com"
+          git checkout --orphan tts-out
+          git rm -rfq --cached .
+          git add *.mp3
+          git commit -qm "audio"
+          git push -f origin tts-out
