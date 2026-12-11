@@ -2,6 +2,7 @@ name: tts
 on:
   push:
     branches: [tts]
+    paths: [teks.txt]
 permissions:
   contents: write
 jobs:
