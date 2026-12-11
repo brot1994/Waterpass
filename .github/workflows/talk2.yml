@@ -1,0 +1,35 @@
+name: talk-cepat
+on:
+  push:
+    branches: [tts]
+    paths: [.github/workflows/talk2.yml]
+permissions:
+  contents: write
+jobs:
+  talk:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.8' }
+      - run: sudo apt-get update -q && sudo apt-get install -y -q ffmpeg
+      - run: |
+          git clone --depth 1 https://github.com/OpenTalker/SadTalker.git st
+          cd st
+          pip install -q torch==1.12.1+cpu torchvision==0.13.1+cpu torchaudio==0.12.1 --extra-index-url https://download.pytorch.org/whl/cpu
+          pip install -q -r requirements.txt
+          bash scripts/download_models.sh
+      - run: |
+          ffmpeg -y -i suara.mp3 -ar 16000 -ac 1 suara.wav
+          cd st
+          python inference.py --driven_audio ../suara.wav --source_image ../foto.jpg --result_dir ../hasil --preprocess full --still --cpu
+          f=$(find ../hasil -name '*.mp4' | head -1); echo "$f"
+          ffmpeg -y -i "$f" -i ../suara.mp3 -map 0:v -map 1:a -c:v libx264 -crf 18 -pix_fmt yuv420p -c:a aac -b:a 160k -shortest ../Foto_Berbicara_MC_cepat.mp4
+      - run: |
+          git config user.name "github-actions"; git config user.email "actions@github.com"
+          git checkout --orphan talk-out2
+          git rm -rfq --cached .
+          git add Foto_Berbicara_MC_cepat.mp4
+          git commit -qm "video"
+          git push -f origin talk-out2
