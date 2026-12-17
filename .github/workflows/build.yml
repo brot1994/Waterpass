@@ -1,0 +1,36 @@
+name: build-subtitle-rapat
+on:
+  push:
+    branches: [zoomsub]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyaudiowpatch numpy requests pykakasi faster-whisper sentencepiece huggingface_hub pyinstaller edge-tts
+      - name: Build exe
+        run: |
+          pyinstaller --noconfirm --windowed --name SubtitleRapat --icon ikon.ico --add-data "ikon.ico;." --collect-all faster_whisper --collect-all pykakasi --collect-all ctranslate2 --collect-all pyaudiowpatch --collect-submodules huggingface_hub --hidden-import sentencepiece subtitle_rapat.py
+      - name: Test audio
+        run: python make_test.py
+      - name: Selftest frozen exe
+        shell: cmd
+        run: |
+          start /wait "" dist\SubtitleRapat\SubtitleRapat.exe --selftest selftest.json test_ja.wav test_id.wav test_mix.wav
+          type selftest.json
+      - name: Pack
+        run: |
+          Compress-Archive -Path dist\SubtitleRapat -DestinationPath SubtitleRapat_dist.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: subtitle-rapat
+          path: |
+            SubtitleRapat_dist.zip
+            selftest.json
