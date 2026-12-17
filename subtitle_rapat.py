@@ -9,7 +9,7 @@ Online: Groq (Whisper large-v3 + LLM). Offline: faster-whisper + NLLB-200 (CTran
 import os, sys, io, json, time, queue, threading, wave, re, datetime, traceback, webbrowser
 
 APP = "Subtitle Rapat"
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 APPDATA = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SubtitleRapat")
 LOCALDATA = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "SubtitleRapat")
 MODEL_DIR = os.path.join(LOCALDATA, "models")
@@ -146,6 +146,7 @@ class OnlineEngine:
         self.key = key.strip()
         self.llm = None
         self.last_call = 0.0
+        self.skip = set()
 
     def _h(self):
         return {"Authorization": "Bearer " + self.key}
@@ -156,11 +157,11 @@ class OnlineEngine:
         r.raise_for_status()
         ids = [m["id"] for m in r.json().get("data", [])]
         for m in LLM_PREF:
-            if m in ids:
+            if m in ids and m not in self.skip:
                 self.llm = m
                 break
         if not self.llm:
-            cands = [i for i in ids if "whisper" not in i and "guard" not in i and "tts" not in i
+            cands = [i for i in ids if i not in self.skip and "whisper" not in i and "guard" not in i and "tts" not in i
                      and "orpheus" not in i and "compound" not in i]
             self.llm = cands[0] if cands else "llama-3.3-70b-versatile"
         log("online ok, llm =", self.llm)
@@ -174,9 +175,16 @@ class OnlineEngine:
         self.last_call = time.time()
         files = {"file": ("audio.wav", wav_bytes(samples), "audio/wav")}
         data = {"model": "whisper-large-v3", "response_format": "verbose_json", "temperature": "0"}
-        r = requests.post(GROQ + "/audio/transcriptions", headers=self._h(), files=files, data=data, timeout=30)
-        if r.status_code == 429:
-            raise RuntimeError("RATE_LIMIT")
+        for attempt in range(3):
+            r = requests.post(GROQ + "/audio/transcriptions", headers=self._h(), files=files, data=data, timeout=30)
+            if r.status_code != 429:
+                break
+            wait = self._retry_after(r)
+            log("whisper 429, tunggu", wait, r.text[:200])
+            if attempt == 2 or wait > 25:
+                raise RuntimeError("RATE_LIMIT " + r.text[:120])
+            time.sleep(wait)
+            files = {"file": ("audio.wav", wav_bytes(samples), "audio/wav")}
         r.raise_for_status()
         j = r.json()
         segs = j.get("segments") or []
@@ -184,7 +192,31 @@ class OnlineEngine:
         text = "".join(s.get("text", "") for s in good).strip() if segs else (j.get("text") or "").strip()
         return text, j.get("language", "")
 
+    @staticmethod
+    def _retry_after(r):
+        try:
+            return min(30.0, float(r.headers.get("retry-after", "5")))
+        except Exception:
+            return 5.0
+
     def translate(self, text, src, context):
+        last = None
+        for _ in range(len(LLM_PREF) + 1):
+            try:
+                return self._translate(text, src, context)
+            except RuntimeError as e:
+                last = e
+                if "RATE_LIMIT" in str(e) and self.llm:
+                    # model ini kena batas -> pindah ke model lain (batasnya terpisah)
+                    log("llm 429 di", self.llm, "-> ganti model")
+                    self.skip.add(self.llm); self.llm = None
+                    continue
+                if "model tidak tersedia" in str(e):
+                    continue
+                raise
+        raise last
+
+    def _translate(self, text, src, context):
         import requests
         if not self.llm:
             self.check()
@@ -206,7 +238,7 @@ class OnlineEngine:
             LLM_PREF.remove(body["model"]) if body["model"] in LLM_PREF else None
             raise RuntimeError("model tidak tersedia: " + body["model"])
         if r.status_code == 429:
-            raise RuntimeError("RATE_LIMIT")
+            raise RuntimeError("RATE_LIMIT " + r.text[:120])
         r.raise_for_status()
         out = r.json()["choices"][0]["message"]["content"] or ""
         out = re.sub(r"<think>.*?</think>", "", out, flags=re.S).strip().strip('"').strip()
@@ -327,11 +359,14 @@ class Processor:
                 used = "online"
             except Exception as e:
                 log("online gagal:", repr(e))
-                if mode == "online":
-                    self.status("Online gagal: " + self._short(e))
+                if mode == "online" or not offline_ready():
+                    # tidak ada cadangan offline -> tetap online, coba lagi di kalimat berikutnya
+                    self.status("Online gagal (%s), mencoba lagi..." % self._short(e))
+                    if "401" in str(e) or "Invalid API Key" in str(e):
+                        self.online = None
                     return
                 self.online_fail_until = time.time() + (60 if "RATE_LIMIT" in str(e) else 30)
-                self.status("Online gagal, pindah ke offline sementara")
+                self.status("Online gagal (%s), pakai offline sementara" % self._short(e))
         if used is None and mode in ("auto", "offline"):
             try:
                 eng = self._get_offline()
@@ -343,6 +378,8 @@ class Processor:
                 self.status("Offline gagal: " + self._short(e))
                 return
         if res:
+            if used == "online":
+                self.online_fail_until = 0.0
             res["engine"] = used
             res["time"] = t0
             self.out_q.put(res)
@@ -706,6 +743,7 @@ def run_gui():
     bot = ttk.Frame(root, padding=(12, 6, 12, 4)); bot.pack(fill="x")
     b_start = ttk.Button(bot, text="▶  Mulai", width=14); b_start.pack(side="left")
     ttk.Button(bot, text="Buka folder notulen", command=lambda: (os.makedirs(NOTES_DIR, exist_ok=True), os.startfile(NOTES_DIR))).pack(side="left", padx=8)
+    ttk.Button(bot, text="Log", width=5, command=lambda: os.startfile(LOG_PATH) if os.path.exists(LOG_PATH) else None).pack(side="left")
     ttk.Label(root, textvariable=status_var, foreground="#555", padding=(12, 0, 12, 10), wraplength=430).pack(fill="x")
 
     def refresh():
