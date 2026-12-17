@@ -9,7 +9,7 @@ Online: Groq (Whisper large-v3 + LLM). Offline: faster-whisper + NLLB-200 (CTran
 import os, sys, io, json, time, queue, threading, wave, re, datetime, traceback, webbrowser
 
 APP = "Subtitle Rapat"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 APPDATA = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SubtitleRapat")
 LOCALDATA = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "SubtitleRapat")
 MODEL_DIR = os.path.join(LOCALDATA, "models")
@@ -149,6 +149,8 @@ class OnlineEngine:
         self.llm = None
         self.last_call = 0.0
         self.skip = set()
+        self.asr_block = {}
+        self.remaining = {}
 
     def _h(self):
         return {"Authorization": "Bearer " + self.key}
@@ -169,30 +171,60 @@ class OnlineEngine:
         log("online ok, llm =", self.llm)
         return self.llm
 
+    ASR_MODELS = ["whisper-large-v3", "whisper-large-v3-turbo"]  # batas harian dihitung per model
+
     def transcribe(self, samples):
         import requests
+        avail = [m for m in self.ASR_MODELS if time.time() >= self.asr_block.get(m, 0)]
+        if not avail:
+            wait = min(self.asr_block.values()) - time.time()
+            raise RuntimeError("QUOTA_DAY pengenal suara Groq habis, pulih ±%d menit lagi" % max(1, wait // 60))
         gap = time.time() - self.last_call
         if gap < 3.1:  # batas gratis 20 permintaan/menit
             time.sleep(3.1 - gap)
-        self.last_call = time.time()
-        files = {"file": ("audio.wav", wav_bytes(samples), "audio/wav")}
-        data = {"model": "whisper-large-v3", "response_format": "verbose_json", "temperature": "0"}
-        for attempt in range(3):
-            r = requests.post(GROQ + "/audio/transcriptions", headers=self._h(), files=files, data=data, timeout=30)
-            if r.status_code != 429:
-                break
-            wait = self._retry_after(r)
-            log("whisper 429, tunggu", wait, r.text[:200])
-            if attempt == 2 or wait > 25:
-                raise RuntimeError("RATE_LIMIT " + r.text[:120])
-            time.sleep(wait)
+        last_err = None
+        for model in avail:
+            self.last_call = time.time()
             files = {"file": ("audio.wav", wav_bytes(samples), "audio/wav")}
-        r.raise_for_status()
-        j = r.json()
-        segs = j.get("segments") or []
-        good = [s for s in segs if not (s.get("no_speech_prob", 0) > 0.6 and s.get("avg_logprob", 0) < -0.8)]
-        text = "".join(s.get("text", "") for s in good).strip() if segs else (j.get("text") or "").strip()
-        return text, j.get("language", "")
+            data = {"model": model, "response_format": "verbose_json", "temperature": "0"}
+            r = requests.post(GROQ + "/audio/transcriptions", headers=self._h(), files=files, data=data, timeout=30)
+            if r.status_code == 429:
+                txt = r.text
+                log("whisper 429", model, txt[:220])
+                if "per day" in txt or "RPD" in txt or "ASD" in txt or "audio seconds per day" in txt.lower():
+                    self.asr_block[model] = time.time() + self._try_again(txt, 3600)
+                    self.remaining[model] = 0
+                else:  # batas per menit/jam
+                    self.asr_block[model] = time.time() + min(120, self._try_again(txt, 30))
+                last_err = RuntimeError("RATE_LIMIT " + txt[:120])
+                continue
+            r.raise_for_status()
+            try:
+                self.remaining[model] = int(r.headers.get("x-ratelimit-remaining-requests", -1))
+            except Exception:
+                pass
+            j = r.json()
+            segs = j.get("segments") or []
+            good = [s for s in segs if not (s.get("no_speech_prob", 0) > 0.6 and s.get("avg_logprob", 0) < -0.8)]
+            text = "".join(s.get("text", "") for s in good).strip() if segs else (j.get("text") or "").strip()
+            return text, j.get("language", "")
+        if all(time.time() < self.asr_block.get(m, 0) and self.remaining.get(m, 1) == 0 for m in self.ASR_MODELS):
+            raise RuntimeError("QUOTA_DAY pengenal suara Groq habis untuk hari ini")
+        raise last_err or RuntimeError("RATE_LIMIT")
+
+    def quota_text(self):
+        parts = [str(self.remaining[m]) for m in self.ASR_MODELS if self.remaining.get(m, -1) >= 0]
+        return ("Groq sisa " + "+".join(parts)) if parts else ""
+
+    @staticmethod
+    def _try_again(txt, default):
+        m = re.search(r"try again in ((?:\d+h)?(?:\d+m)?(?:[\d.]+s)?)", txt)
+        if not m or not m.group(1):
+            return default
+        t = m.group(1); sec = 0.0
+        for v, u in re.findall(r"([\d.]+)([hms])", t):
+            sec += float(v) * {"h": 3600, "m": 60, "s": 1}[u]
+        return max(5, sec + 5)
 
     @staticmethod
     def _retry_after(r):
@@ -461,7 +493,9 @@ class Processor:
                 if "401" in str(e) or "Invalid API Key" in str(e):
                     self.engines.pop(n, None)
                 has_backup = (i + 1 < len(names)) or (mode == "auto" and offline_ready())
-                if has_backup:  # istirahatkan sebentar, pakai cadangan dulu
+                if "QUOTA_DAY" in str(e):
+                    pass  # mesin sendiri sudah tahu kapan kuota pulih; penerjemahnya tetap boleh dipakai
+                elif has_backup:  # istirahatkan sebentar, pakai cadangan dulu
                     self.fail_until[n] = time.time() + (60 if "RATE_LIMIT" in str(e) else 20)
         if used is None and mode in ("auto", "offline") and (mode == "offline" or offline_ready()):
             try:
@@ -482,29 +516,38 @@ class Processor:
             res["engine"] = used
             res["time"] = t0
             self.out_q.put(res)
-        self.status("Mendengarkan (%s)" % used + (" — cadangan dipakai" if errs else ""))
+        q = ""
+        g = self.engines.get("groq")
+        if g is not None and hasattr(g, "quota_text"):
+            q = g.quota_text()
+        label = used if used != "offline" else ("offline" + (" + terjemah online" if res and res.get("tr_online") else ""))
+        self.status("Mendengarkan (%s)" % label + (" — cadangan dipakai" if errs else "") + (" · " + q if q else ""))
 
     def _translate_any(self, eng, text, lang):
-        tried = [eng]
-        try:
-            return eng.translate(text, lang, self.context)
-        except Exception as e:
-            log("translate gagal", getattr(eng, "name", "offline"), repr(e))
+        """Utamakan penerjemah online (lebih bagus), lalu offline. Return (teks, online?)."""
+        order = []
+        if not isinstance(eng, OfflineEngine):
+            order.append(eng)
         for n in self._online_names():
+            if time.time() < self.fail_until.get(n, 0) and order:
+                continue
             try:
                 e2 = self._get(n)
-                if e2 in tried:
-                    continue
-                tried.append(e2)
-                return e2.translate(text, lang, self.context)
+                if e2 not in order:
+                    order.append(e2)
             except Exception as e:
-                log("translate cadangan gagal", n, repr(e))
+                log("siapkan penerjemah", n, repr(e))
+        for e2 in order:
+            try:
+                return e2.translate(text, lang, self.context), True
+            except Exception as e:
+                log("translate gagal", getattr(e2, "name", "?"), repr(e))
         if offline_ready():
             try:
-                return self._get_offline().translate(text, lang)
+                return self._get_offline().translate(text, lang), False
             except Exception as e:
                 log("translate offline gagal", repr(e))
-        return "(terjemahan gagal)"
+        return "(terjemahan gagal)", False
 
     def _finish(self, eng, text, lang):
         text = (text or "").strip()
@@ -513,7 +556,7 @@ class Processor:
         lang = decide_lang(lang, text)
         r = {"lang": lang, "src": text, "romaji": "", "id": text}
         if lang in ("ja", "en"):
-            r["id"] = self._translate_any(eng, text, lang)
+            r["id"], r["tr_online"] = self._translate_any(eng, text, lang)
             if lang == "ja":
                 r["romaji"] = romaji(text)
         self.context.append(text)
@@ -578,7 +621,8 @@ class Segmenter:
                 else:
                     self.silence += 1
                 n = len(self.buf)
-                if (self.silence >= 30 and n >= 50) or n >= 500 or (self.silence >= 45):
+                # hemat kuota: potong di jeda 0,6 dtk hanya kalau sudah >=4 dtk; jeda 1,2 dtk selalu potong
+                if (self.silence >= 30 and n >= 200) or (self.silence >= 60 and n >= 50) or n >= 600:
                     self._emit()
 
     def feed_silence(self, seconds):
