@@ -9,7 +9,7 @@ Online: Groq (Whisper large-v3 + LLM). Offline: faster-whisper + NLLB-200 (CTran
 import os, sys, io, json, time, queue, threading, wave, re, datetime, traceback, webbrowser
 
 APP = "Subtitle Rapat"
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 APPDATA = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SubtitleRapat")
 LOCALDATA = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "SubtitleRapat")
 MODEL_DIR = os.path.join(LOCALDATA, "models")
@@ -27,7 +27,7 @@ NLLB_SPM_REPO = "facebook/nllb-200-distilled-600M"
 SR = 16000
 
 DEFAULT_CFG = {
-    "api_key": "", "mode": "auto", "show_ja": True, "show_romaji": True, "show_id_lines": True,
+    "api_key": "", "gemini_key": "", "mode": "auto", "first_run_done": False, "show_ja": True, "show_romaji": True, "show_id_lines": True,
     "font": 18, "width": 900, "opacity": 0.88, "x": None, "y": None, "device": "default",
     "sensitivity": 3, "save_notes": True,
 }
@@ -142,6 +142,8 @@ def wav_bytes(samples):
 
 # ---------------------------------------------------------------- mesin ONLINE (Groq)
 class OnlineEngine:
+    name = "groq"
+
     def __init__(self, key):
         self.key = key.strip()
         self.llm = None
@@ -318,17 +320,104 @@ class OfflineEngine:
         return self.sp.decode(hyp).strip()
 
 
+# ---------------------------------------------------------------- mesin ONLINE cadangan (Google Gemini)
+GEMINI = "https://generativelanguage.googleapis.com/v1beta"
+
+
+class GeminiEngine:
+    name = "gemini"
+
+    def __init__(self, key):
+        self.key = key.strip()
+        self.model = None
+        self._last = (None, None)
+        self.last_call = 0.0
+
+    def _h(self):
+        return {"x-goog-api-key": self.key, "Content-Type": "application/json"}
+
+    def check(self):
+        import requests
+        r = requests.get(GEMINI + "/models?pageSize=200", headers=self._h(), timeout=15)
+        if r.status_code in (400, 401, 403):
+            raise RuntimeError("401 kunci Gemini salah: " + r.text[:100])
+        r.raise_for_status()
+        names = []
+        for m in r.json().get("models", []):
+            n = m.get("name", "").replace("models/", "")
+            if "generateContent" not in m.get("supportedGenerationMethods", []):
+                continue
+            if "flash" not in n or any(x in n for x in ("image", "tts", "live", "embed", "transcribe", "audio", "thinking", "exp")):
+                continue
+            names.append(n)
+
+        def score(n):
+            v = re.findall(r"(\d+(?:\.\d+)?)", n)
+            ver = float(v[0]) if v else 0
+            return (0 if "preview" in n else 1, 1 if "lite" in n else 0, ver, 0 if re.search(r"-\d{3,}", n) else 1)
+        names.sort(key=score, reverse=True)
+        self.model = names[0] if names else "gemini-2.5-flash"
+        log("gemini ok, model =", self.model)
+        return self.model
+
+    def _post(self, parts, json_out):
+        import requests
+        if not self.model:
+            self.check()
+        gap = time.time() - self.last_call
+        if gap < 4.0:  # paket gratis: batasi permintaan per menit
+            time.sleep(4.0 - gap)
+        self.last_call = time.time()
+        body = {"contents": [{"role": "user", "parts": parts}], "generationConfig": {"temperature": 0.1}}
+        if json_out:
+            body["generationConfig"]["responseMimeType"] = "application/json"
+        r = requests.post("%s/models/%s:generateContent" % (GEMINI, self.model), headers=self._h(), json=body, timeout=40)
+        if r.status_code == 429:
+            raise RuntimeError("RATE_LIMIT gemini " + r.text[:100])
+        if r.status_code == 404:
+            self.model = None
+            raise RuntimeError("model gemini tidak tersedia")
+        r.raise_for_status()
+        c = r.json().get("candidates") or []
+        if not c:
+            return ""
+        return "".join(p.get("text", "") for p in c[0].get("content", {}).get("parts", []) if not p.get("thought"))
+
+    def transcribe(self, samples):
+        import base64
+        prompt = ("This audio is from a live business meeting at PT Asano Gear Indonesia (automotive gears). "
+                  "Speakers use Japanese, Indonesian, or sometimes English. Transcribe exactly what is said in the "
+                  "ORIGINAL language (Japanese in kanji/kana), then translate it into natural Indonesian. "
+                  "If there is no clear speech, return empty text. Reply ONLY with JSON: "
+                  '{"lang": "ja" or "id" or "en", "text": "<transcript>", "id": "<Indonesian translation>"}')
+        out = self._post([{"inline_data": {"mime_type": "audio/wav", "data": base64.b64encode(wav_bytes(samples)).decode()}},
+                          {"text": prompt}], True)
+        m = re.search(r"\{.*\}", out, re.S)
+        j = json.loads(m.group(0)) if m else {}
+        text = (j.get("text") or "").strip()
+        self._last = (text, (j.get("id") or "").strip())
+        return text, j.get("lang", "")
+
+    def translate(self, text, src, context=None):
+        if self._last[0] == text and self._last[1]:
+            return self._last[1]
+        srcname = {"ja": "Japanese", "en": "English"}.get(src, src)
+        p = ("Translate this %s sentence from a meeting at an automotive gear factory into natural, concise "
+             "Indonesian. Output only the translation.\n\n%s" % (srcname, text))
+        return self._post([{"text": p}], False).strip().strip('"')
+
+
 # ---------------------------------------------------------------- pemroses
 class Processor:
-    """Menerima potongan audio, menghasilkan dict hasil ke out_q."""
+    """Menerima potongan audio, menghasilkan dict hasil ke out_q.
+    Urutan: Groq -> Gemini -> offline (yang tersedia)."""
 
     def __init__(self, cfg, out_q, status):
         self.cfg, self.out_q, self.status = cfg, out_q, status
-        self.online = None
+        self.engines = {}
         self.offline = None
-        self.offline_err = None
         self.context = []
-        self.online_fail_until = 0.0
+        self.fail_until = {}
 
     def _get_offline(self):
         if self.offline is None:
@@ -338,36 +427,43 @@ class Processor:
             self.offline = OfflineEngine()
         return self.offline
 
-    def _get_online(self):
-        key = self.cfg.get("api_key", "").strip()
+    def _get(self, name):
+        key = (self.cfg.get("api_key" if name == "groq" else "gemini_key") or "").strip()
         if not key:
-            raise RuntimeError("Kunci API belum diisi")
-        if self.online is None or self.online.key != key:
-            self.online = OnlineEngine(key)
-            self.online.check()
-        return self.online
+            return None
+        e = self.engines.get(name)
+        if e is None or e.key != key:
+            e = OnlineEngine(key) if name == "groq" else GeminiEngine(key)
+            e.check()
+            self.engines[name] = e
+        return e
+
+    def _online_names(self):
+        return [n for n in ("groq", "gemini") if (self.cfg.get("api_key" if n == "groq" else "gemini_key") or "").strip()]
 
     def process(self, samples, t0):
         mode = self.cfg.get("mode", "auto")
-        res = None
-        used = None
-        if mode in ("auto", "online") and time.time() >= self.online_fail_until:
+        res, used, errs = None, None, []
+        names = self._online_names() if mode in ("auto", "online") else []
+        for i, n in enumerate(names):
+            if time.time() < self.fail_until.get(n, 0):
+                continue
             try:
-                eng = self._get_online()
+                eng = self._get(n)
                 text, lang = eng.transcribe(samples)
                 res = self._finish(eng, text, lang)
-                used = "online"
+                used = n
+                self.fail_until[n] = 0
+                break
             except Exception as e:
-                log("online gagal:", repr(e))
-                if mode == "online" or not offline_ready():
-                    # tidak ada cadangan offline -> tetap online, coba lagi di kalimat berikutnya
-                    self.status("Online gagal (%s), mencoba lagi..." % self._short(e))
-                    if "401" in str(e) or "Invalid API Key" in str(e):
-                        self.online = None
-                    return
-                self.online_fail_until = time.time() + (60 if "RATE_LIMIT" in str(e) else 30)
-                self.status("Online gagal (%s), pakai offline sementara" % self._short(e))
-        if used is None and mode in ("auto", "offline"):
+                log(n, "gagal:", repr(e))
+                errs.append("%s: %s" % (n.capitalize(), self._short(e)))
+                if "401" in str(e) or "Invalid API Key" in str(e):
+                    self.engines.pop(n, None)
+                has_backup = (i + 1 < len(names)) or (mode == "auto" and offline_ready())
+                if has_backup:  # istirahatkan sebentar, pakai cadangan dulu
+                    self.fail_until[n] = time.time() + (60 if "RATE_LIMIT" in str(e) else 20)
+        if used is None and mode in ("auto", "offline") and (mode == "offline" or offline_ready()):
             try:
                 eng = self._get_offline()
                 text, lang = eng.transcribe(samples)
@@ -375,15 +471,40 @@ class Processor:
                 used = "offline"
             except Exception as e:
                 log("offline gagal:", repr(e), traceback.format_exc())
-                self.status("Offline gagal: " + self._short(e))
-                return
+                errs.append("Offline: " + self._short(e))
+        if used is None:
+            if errs:
+                self.status("Gagal (%s), mencoba lagi di kalimat berikutnya" % "; ".join(errs))
+            elif mode == "auto" and not names and not offline_ready():
+                self.status("Isi kunci API atau unduh model offline dulu")
+            return
         if res:
-            if used == "online":
-                self.online_fail_until = 0.0
             res["engine"] = used
             res["time"] = t0
             self.out_q.put(res)
-            self.status("Mendengarkan (%s)" % used)
+        self.status("Mendengarkan (%s)" % used + (" — cadangan dipakai" if errs else ""))
+
+    def _translate_any(self, eng, text, lang):
+        tried = [eng]
+        try:
+            return eng.translate(text, lang, self.context)
+        except Exception as e:
+            log("translate gagal", getattr(eng, "name", "offline"), repr(e))
+        for n in self._online_names():
+            try:
+                e2 = self._get(n)
+                if e2 in tried:
+                    continue
+                tried.append(e2)
+                return e2.translate(text, lang, self.context)
+            except Exception as e:
+                log("translate cadangan gagal", n, repr(e))
+        if offline_ready():
+            try:
+                return self._get_offline().translate(text, lang)
+            except Exception as e:
+                log("translate offline gagal", repr(e))
+        return "(terjemahan gagal)"
 
     def _finish(self, eng, text, lang):
         text = (text or "").strip()
@@ -392,14 +513,7 @@ class Processor:
         lang = decide_lang(lang, text)
         r = {"lang": lang, "src": text, "romaji": "", "id": text}
         if lang in ("ja", "en"):
-            try:
-                r["id"] = eng.translate(text, lang, self.context)
-            except Exception as e:
-                log("translate gagal", repr(e))
-                if isinstance(eng, OnlineEngine) and offline_ready():
-                    r["id"] = self._get_offline().translate(text, lang)
-                else:
-                    r["id"] = "(terjemahan gagal)"
+            r["id"] = self._translate_any(eng, text, lang)
             if lang == "ja":
                 r["romaji"] = romaji(text)
         self.context.append(text)
@@ -409,7 +523,7 @@ class Processor:
     @staticmethod
     def _short(e):
         s = str(e)
-        if "401" in s or "Invalid API Key" in s:
+        if "401" in s or "Invalid API Key" in s or "API key not valid" in s or "kunci Gemini salah" in s:
             return "kunci API salah"
         if "RATE_LIMIT" in s:
             return "batas gratis per menit tercapai"
@@ -662,21 +776,96 @@ def run_gui():
     ttk.Label(top, text="Subtitle Rapat", font=("Segoe UI Semibold", 14)).grid(row=0, column=0, sticky="w")
     l_mode = ttk.Label(top, text="", foreground="#0F6E56"); l_mode.grid(row=0, column=1, sticky="e")
 
-    lf1 = ttk.LabelFrame(root, text="Kunci API Groq (untuk mode online, gratis)", padding=8); lf1.pack(fill="x", **pad)
-    key_var = tk.StringVar(value=cfg["api_key"])
-    e_key = ttk.Entry(lf1, textvariable=key_var, show="•", width=46); e_key.grid(row=0, column=0, columnspan=3, sticky="we")
-    def save_key():
-        cfg["api_key"] = key_var.get().strip(); save_cfg(cfg); proc.online = None
+    lf1 = ttk.LabelFrame(root, text="Kunci AI online (gratis)", padding=8); lf1.pack(fill="x", **pad)
+    KEYS = {
+        "groq": {"cfg": "api_key", "label": "Groq (utama)", "url": "https://console.groq.com/keys",
+                 "re": re.compile(r"gsk_[A-Za-z0-9]{40,}"), "cls": OnlineEngine},
+        "gemini": {"cfg": "gemini_key", "label": "Gemini (cadangan)", "url": "https://aistudio.google.com/apikey",
+                   "re": re.compile(r"AIza[0-9A-Za-z_\-]{35}"), "cls": GeminiEngine},
+    }
+    watch = {"name": None, "until": 0, "seen": ""}
+    help_lbl = ttk.Label(lf1, text="", foreground="#185FA5", wraplength=420)
+
+    def check_key(name, quiet=False):
+        k = KEYS[name]
         def t():
             try:
-                OnlineEngine(cfg["api_key"]).check(); set_status("Kunci API valid. Mode online siap.")
+                k["cls"](cfg[k["cfg"]]).check()
+                root.after(0, lambda: k["ok"].config(text="✔ siap", foreground="#0F6E56"))
+                set_status("Kunci %s valid." % k["label"])
             except Exception as e:
-                set_status("Kunci API gagal dicek: " + Processor._short(e))
-        threading.Thread(target=t, daemon=True).start(); set_status("Mengecek kunci API...")
-    ttk.Button(lf1, text="Simpan & cek", command=save_key).grid(row=1, column=0, sticky="w", pady=(6, 0))
-    ttk.Button(lf1, text="Cara dapat kunci", command=lambda: webbrowser.open("https://console.groq.com/keys")).grid(row=1, column=1, sticky="w", pady=(6, 0))
+                msg = Processor._short(e)
+                root.after(0, lambda: k["ok"].config(text="✖ " + msg[:22], foreground="#A32D2D"))
+                set_status("Kunci %s gagal dicek: %s" % (k["label"], msg))
+        if cfg[k["cfg"]]:
+            k["ok"].config(text="mengecek...", foreground="#555"); threading.Thread(target=t, daemon=True).start()
+        else:
+            k["ok"].config(text="belum diisi", foreground="#888")
+
+    def save_key(name):
+        k = KEYS[name]
+        cfg[k["cfg"]] = k["var"].get().strip(); save_cfg(cfg); proc.engines.pop(name, None)
+        check_key(name)
+
+    def start_watch(name):
+        k = KEYS[name]
+        try:
+            watch["seen"] = root.clipboard_get()
+        except Exception:
+            watch["seen"] = ""
+        watch["name"], watch["until"] = name, time.time() + 600
+        webbrowser.open(k["url"])
+        if name == "groq":
+            txt = ("Browser terbuka: login (bisa pakai akun Google) → klik 'Create API Key' → beri nama bebas → "
+                   "Submit → klik 'Copy'. Kunci akan terisi sendiri di sini.")
+        else:
+            txt = ("Browser terbuka: login akun Google → setujui syarat → klik 'Create API key' → "
+                   "klik 'Copy'. Kunci akan terisi sendiri di sini.")
+        help_lbl.config(text="⏳ " + txt)
+        help_lbl.grid(row=4, column=0, columnspan=4, sticky="w", pady=(6, 0))
+
+    def poll_clip():
+        n = watch["name"]
+        if n and time.time() < watch["until"]:
+            try:
+                c = root.clipboard_get()
+            except Exception:
+                c = ""
+            if c and c != watch["seen"]:
+                watch["seen"] = c
+                m = KEYS[n]["re"].search(c.strip())
+                if m:
+                    KEYS[n]["var"].set(m.group(0)); save_key(n)
+                    watch["name"] = None
+                    help_lbl.config(text="✔ Kunci %s tersalin dan tersimpan otomatis." % KEYS[n]["label"])
+        elif n:
+            watch["name"] = None; help_lbl.grid_remove()
+        root.after(700, poll_clip)
+
     show_k = tk.BooleanVar(value=False)
-    ttk.Checkbutton(lf1, text="Lihat", variable=show_k, command=lambda: e_key.config(show="" if show_k.get() else "•")).grid(row=1, column=2, sticky="e", pady=(6, 0))
+    for row, name in enumerate(("groq", "gemini")):
+        k = KEYS[name]
+        ttk.Label(lf1, text=k["label"]).grid(row=row * 2, column=0, sticky="w")
+        k["ok"] = ttk.Label(lf1, text="", width=16); k["ok"].grid(row=row * 2, column=3, sticky="e")
+        k["var"] = tk.StringVar(value=cfg[k["cfg"]])
+        k["entry"] = ttk.Entry(lf1, textvariable=k["var"], show="•", width=30)
+        k["entry"].grid(row=row * 2 + 1, column=0, sticky="we", pady=(0, 6))
+        ttk.Button(lf1, text="Ambil kunci otomatis", command=lambda n=name: start_watch(n)).grid(row=row * 2 + 1, column=1, sticky="w", padx=4, pady=(0, 6))
+        ttk.Button(lf1, text="Simpan", width=7, command=lambda n=name: save_key(n)).grid(row=row * 2 + 1, column=2, columnspan=2, sticky="w", pady=(0, 6))
+    ttk.Checkbutton(lf1, text="Lihat kunci", variable=show_k,
+                    command=lambda: [KEYS[n]["entry"].config(show="" if show_k.get() else "•") for n in KEYS]).grid(row=5, column=0, sticky="w")
+    for n in KEYS:
+        check_key(n, True)
+    root.after(700, poll_clip)
+
+    def first_run():
+        if not cfg.get("first_run_done") and not cfg["api_key"]:
+            cfg["first_run_done"] = True; save_cfg(cfg)
+            if messagebox.askyesno(APP, "Selamat datang di Subtitle Rapat!\n\nSupaya terjemahan online jalan, perlu kunci gratis dari Groq "
+                                         "(sekali saja, ±2 menit).\n\nBuka halaman Groq sekarang? Setelah login dan klik 'Copy', "
+                                         "kuncinya akan terisi sendiri."):
+                start_watch("groq")
+    root.after(800, first_run)
 
     lf2 = ttk.LabelFrame(root, text="Mode", padding=8); lf2.pack(fill="x", **pad)
     mode_var = tk.StringVar(value=cfg["mode"])
@@ -788,11 +977,12 @@ def run_gui():
         if cfg["mode"] == "offline" and not offline_ready():
             messagebox.showinfo(APP, "Model offline belum diunduh. Klik 'Unduh model offline' dulu, atau pilih mode Otomatis/Online.")
             return
-        if cfg["mode"] in ("online",) and not cfg["api_key"]:
-            messagebox.showinfo(APP, "Isi kunci API Groq dulu untuk mode online.")
+        has_key = bool(cfg["api_key"] or cfg["gemini_key"])
+        if cfg["mode"] in ("online",) and not has_key:
+            messagebox.showinfo(APP, "Isi kunci Groq atau Gemini dulu untuk mode online (klik 'Ambil kunci otomatis').")
             return
-        if cfg["mode"] == "auto" and not cfg["api_key"] and not offline_ready():
-            messagebox.showinfo(APP, "Isi kunci API Groq (online) atau unduh model offline dulu.")
+        if cfg["mode"] == "auto" and not has_key and not offline_ready():
+            messagebox.showinfo(APP, "Isi kunci Groq/Gemini (online) atau unduh model offline dulu.")
             return
         seg = Segmenter(on_segment, cfg["sensitivity"])
         cap = Capture(cfg["device"], seg)

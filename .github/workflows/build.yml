@@ -27,13 +27,22 @@ jobs:
         run: |
           start /wait "" dist\SubtitleRapat\SubtitleRapat.exe --selftest selftest.json test_ja.wav test_id.wav test_mix.wav
           type selftest.json
+      - name: GUI screenshot
+        shell: bash
+        run: |
+          pip install pillow
+          mkdir -p "$APPDATA/SubtitleRapat"
+          echo '{"first_run_done": true, "mode": "auto"}' > "$APPDATA/SubtitleRapat/config.json"
+          (./dist/SubtitleRapat/SubtitleRapat.exe &) ; sleep 12
+          python -c "from PIL import ImageGrab; ImageGrab.grab().save('gui.png')"
+          taskkill //IM SubtitleRapat.exe //F || true
       - name: Pack
         run: |
           Compress-Archive -Path dist\SubtitleRapat -DestinationPath SubtitleRapat_dist.zip
       - name: Publish to branch
         shell: bash
         run: |
-          mkdir out && cp selftest.json out/
+          mkdir out && cp selftest.json out/ && cp gui.png out/ || true
           python -c "import sys;d=open('SubtitleRapat_dist.zip','rb').read();[open('out/part%02d'%i,'wb').write(d[o:o+45000000]) for i,o in enumerate(range(0,len(d),45000000))]"
           cd out && git init -q -b zoomsub-out && git add -A && git -c user.name=ci -c user.email=ci@x commit -qm out
           git push -f https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }} zoomsub-out
