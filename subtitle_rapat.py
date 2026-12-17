@@ -9,7 +9,7 @@ Online: Groq (Whisper large-v3 + LLM). Offline: faster-whisper + NLLB-200 (CTran
 import os, sys, io, json, time, queue, threading, wave, re, datetime, traceback, webbrowser
 
 APP = "Subtitle Rapat"
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 APPDATA = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SubtitleRapat")
 LOCALDATA = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "SubtitleRapat")
 MODEL_DIR = os.path.join(LOCALDATA, "models")
@@ -27,7 +27,7 @@ NLLB_SPM_REPO = "facebook/nllb-200-distilled-600M"
 SR = 16000
 
 DEFAULT_CFG = {
-    "api_key": "", "gemini_key": "", "mode": "auto", "first_run_done": False, "show_ja": True, "show_romaji": True, "show_id_lines": True,
+    "api_key": "", "gemini_key": "", "deepgram_key": "", "mode": "auto", "first_run_done": False, "show_ja": True, "show_romaji": True, "show_id_lines": True,
     "font": 18, "width": 900, "opacity": 0.88, "x": None, "y": None, "device": "default",
     "sensitivity": 3, "save_notes": True,
 }
@@ -376,6 +376,95 @@ class OfflineEngine:
         return self.sp.decode(hyp).strip()
 
 
+# ---------------------------------------------------------------- pengenal suara ONLINE utama (Deepgram)
+DEEPGRAM = "https://api.deepgram.com/v1"
+CJK_SPACE = re.compile(r"(?<=[\u3000-\u30ff\u4e00-\u9fff\uff00-\uffef])\s+(?=[\u3000-\u30ff\u4e00-\u9fff\uff00-\uffef])")
+
+
+class DeepgramEngine:
+    name = "deepgram"
+    translate = None  # hanya pengenal suara; terjemahan lewat Groq/Gemini/offline
+    # urutan percobaan parameter; yang pertama berhasil dipakai terus
+    VARIANTS = [
+        [("model", "nova-3"), ("detect_language", "ja"), ("detect_language", "id"), ("detect_language", "en")],
+        [("model", "nova-3"), ("detect_language", "true")],
+        [("model", "nova-2"), ("detect_language", "ja"), ("detect_language", "id"), ("detect_language", "en")],
+        [("model", "nova-2"), ("detect_language", "true")],
+    ]
+
+    def __init__(self, key):
+        self.key = key.strip()
+        self.variant = None
+        self.project = None
+        self.balance = None
+        self.calls = 0
+
+    def _h(self, ctype=None):
+        h = {"Authorization": "Token " + self.key}
+        if ctype:
+            h["Content-Type"] = ctype
+        return h
+
+    def check(self):
+        import requests
+        r = requests.get(DEEPGRAM + "/projects", headers=self._h(), timeout=15)
+        if r.status_code in (401, 403):
+            raise RuntimeError("401 kunci Deepgram salah")
+        r.raise_for_status()
+        ps = r.json().get("projects") or []
+        self.project = ps[0]["project_id"] if ps else None
+        self.refresh_balance()
+        log("deepgram ok, project", self.project, "saldo", self.balance)
+        return True
+
+    def refresh_balance(self):
+        import requests
+        if not self.project:
+            return
+        try:
+            r = requests.get("%s/projects/%s/balances" % (DEEPGRAM, self.project), headers=self._h(), timeout=10)
+            if r.ok:
+                b = r.json().get("balances") or []
+                if b:
+                    self.balance = float(b[0].get("amount", 0))
+        except Exception as e:
+            log("saldo deepgram", repr(e))
+
+    def quota_text(self):
+        return "Deepgram sisa $%.2f" % self.balance if self.balance is not None else ""
+
+    def transcribe(self, samples):
+        import requests
+        data = wav_bytes(samples)
+        variants = [self.variant] if self.variant else self.VARIANTS
+        last = None
+        for v in variants:
+            params = list(v) + [("smart_format", "true"), ("punctuate", "true")]
+            r = requests.post(DEEPGRAM + "/listen", params=params, headers=self._h("audio/wav"), data=data, timeout=30)
+            if r.status_code == 400 and self.variant is None:
+                log("deepgram varian ditolak", v, r.text[:160]); last = r.text[:120]
+                continue
+            if r.status_code in (401, 403):
+                raise RuntimeError("401 kunci Deepgram salah")
+            if r.status_code == 402 or "insufficient" in r.text.lower():
+                raise RuntimeError("QUOTA_DAY kredit Deepgram habis")
+            if r.status_code == 429:
+                raise RuntimeError("RATE_LIMIT deepgram")
+            r.raise_for_status()
+            if self.variant is None:
+                self.variant = v; log("deepgram pakai", v)
+            ch = (r.json().get("results", {}).get("channels") or [{}])[0]
+            alt = (ch.get("alternatives") or [{}])[0]
+            text = CJK_SPACE.sub("", (alt.get("transcript") or "").strip())
+            if alt.get("confidence", 1) < 0.35 and len(text) < 12:
+                text = ""
+            self.calls += 1
+            if self.calls % 40 == 0:
+                threading.Thread(target=self.refresh_balance, daemon=True).start()
+            return text, ch.get("detected_language", "")
+        raise RuntimeError("Deepgram menolak semua pengaturan: %s" % last)
+
+
 # ---------------------------------------------------------------- mesin ONLINE cadangan (Google Gemini)
 GEMINI = "https://generativelanguage.googleapis.com/v1beta"
 
@@ -493,19 +582,22 @@ class Processor:
             self.offline = OfflineEngine()
         return self.offline
 
+    CFGKEY = {"deepgram": "deepgram_key", "groq": "api_key", "gemini": "gemini_key"}
+
     def _get(self, name):
-        key = (self.cfg.get("api_key" if name == "groq" else "gemini_key") or "").strip()
+        key = (self.cfg.get(self.CFGKEY[name]) or "").strip()
         if not key:
             return None
         e = self.engines.get(name)
         if e is None or e.key != key:
-            e = OnlineEngine(key) if name == "groq" else GeminiEngine(key)
+            e = {"deepgram": DeepgramEngine, "groq": OnlineEngine, "gemini": GeminiEngine}[name](key)
             e.check()
             self.engines[name] = e
         return e
 
-    def _online_names(self):
-        return [n for n in ("groq", "gemini") if (self.cfg.get("api_key" if n == "groq" else "gemini_key") or "").strip()]
+    def _online_names(self, translators=False):
+        order = ("groq", "gemini") if translators else ("deepgram", "groq", "gemini")
+        return [n for n in order if (self.cfg.get(self.CFGKEY[n]) or "").strip()]
 
     def process(self, samples, t0):
         mode = self.cfg.get("mode", "auto")
@@ -550,19 +642,17 @@ class Processor:
             res["engine"] = used
             res["time"] = t0
             self.out_q.put(res)
-        q = ""
-        g = self.engines.get("groq")
-        if g is not None and hasattr(g, "quota_text"):
-            q = g.quota_text()
+        q = " · ".join(t for t in (self.engines[n].quota_text() for n in ("deepgram", "groq")
+                                    if n in self.engines and hasattr(self.engines[n], "quota_text")) if t)
         label = used if used != "offline" else ("offline" + (" + terjemah online" if res and res.get("tr_online") else ""))
         self.status("Mendengarkan (%s)" % label + (" — cadangan dipakai" if errs else "") + (" · " + q if q else ""))
 
     def _translate_any(self, eng, text, lang):
         """Utamakan penerjemah online (lebih bagus), lalu offline. Return (teks, online?)."""
         order = []
-        if not isinstance(eng, OfflineEngine):
+        if not isinstance(eng, OfflineEngine) and callable(getattr(eng, "translate", None)):
             order.append(eng)
-        for n in self._online_names():
+        for n in self._online_names(translators=True):
             if time.time() < self.fail_until.get(n, 0) and order:
                 continue
             try:
@@ -865,7 +955,9 @@ def run_gui():
 
     lf1 = ttk.LabelFrame(root, text="Kunci AI online (gratis)", padding=8); lf1.pack(fill="x", **pad)
     KEYS = {
-        "groq": {"cfg": "api_key", "label": "Groq (utama)", "url": "https://console.groq.com/keys",
+        "deepgram": {"cfg": "deepgram_key", "label": "Deepgram (suara, utama)", "url": "https://console.deepgram.com/signup",
+                     "re": re.compile(r"\b[0-9a-f]{40}\b"), "cls": DeepgramEngine},
+        "groq": {"cfg": "api_key", "label": "Groq (terjemah + suara)", "url": "https://console.groq.com/keys",
                  "re": re.compile(r"gsk_[A-Za-z0-9]{40,}"), "cls": OnlineEngine},
         "gemini": {"cfg": "gemini_key", "label": "Gemini (cadangan)", "url": "https://aistudio.google.com/apikey",
                    "re": re.compile(r"AIza[0-9A-Za-z_\-]{35}"), "cls": GeminiEngine},
@@ -902,14 +994,17 @@ def run_gui():
             watch["seen"] = ""
         watch["name"], watch["until"] = name, time.time() + 600
         webbrowser.open(k["url"])
-        if name == "groq":
+        if name == "deepgram":
+            txt = ("Browser terbuka: daftar/login (bisa pakai akun Google) → menu 'API Keys' → 'Create a New API Key' → "
+                   "beri nama bebas → Create → klik 'Copy'. Kunci akan terisi sendiri di sini.")
+        elif name == "groq":
             txt = ("Browser terbuka: login (bisa pakai akun Google) → klik 'Create API Key' → beri nama bebas → "
                    "Submit → klik 'Copy'. Kunci akan terisi sendiri di sini.")
         else:
             txt = ("Browser terbuka: login akun Google → setujui syarat → klik 'Create API key' → "
                    "klik 'Copy'. Kunci akan terisi sendiri di sini.")
         help_lbl.config(text="⏳ " + txt)
-        help_lbl.grid(row=4, column=0, columnspan=4, sticky="w", pady=(6, 0))
+        help_lbl.grid(row=8, column=0, columnspan=4, sticky="w", pady=(6, 0))
 
     def poll_clip():
         n = watch["name"]
@@ -930,28 +1025,29 @@ def run_gui():
         root.after(700, poll_clip)
 
     show_k = tk.BooleanVar(value=False)
-    for row, name in enumerate(("groq", "gemini")):
+    for row, name in enumerate(("deepgram", "groq", "gemini")):
         k = KEYS[name]
-        ttk.Label(lf1, text=k["label"]).grid(row=row * 2, column=0, sticky="w")
-        k["ok"] = ttk.Label(lf1, text="", width=16); k["ok"].grid(row=row * 2, column=3, sticky="e")
+        ttk.Label(lf1, text=k["label"]).grid(row=row * 2, column=0, columnspan=2, sticky="w")
+        k["ok"] = ttk.Label(lf1, text="", width=16); k["ok"].grid(row=row * 2, column=2, columnspan=2, sticky="e")
         k["var"] = tk.StringVar(value=cfg[k["cfg"]])
         k["entry"] = ttk.Entry(lf1, textvariable=k["var"], show="•", width=30)
-        k["entry"].grid(row=row * 2 + 1, column=0, sticky="we", pady=(0, 6))
-        ttk.Button(lf1, text="Ambil kunci otomatis", command=lambda n=name: start_watch(n)).grid(row=row * 2 + 1, column=1, sticky="w", padx=4, pady=(0, 6))
-        ttk.Button(lf1, text="Simpan", width=7, command=lambda n=name: save_key(n)).grid(row=row * 2 + 1, column=2, columnspan=2, sticky="w", pady=(0, 6))
+        k["entry"].grid(row=row * 2 + 1, column=0, sticky="we", pady=(0, 4))
+        ttk.Button(lf1, text="Ambil kunci otomatis", command=lambda n=name: start_watch(n)).grid(row=row * 2 + 1, column=1, sticky="w", padx=4, pady=(0, 4))
+        ttk.Button(lf1, text="Simpan", width=7, command=lambda n=name: save_key(n)).grid(row=row * 2 + 1, column=2, columnspan=2, sticky="w", pady=(0, 4))
     ttk.Checkbutton(lf1, text="Lihat kunci", variable=show_k,
-                    command=lambda: [KEYS[n]["entry"].config(show="" if show_k.get() else "•") for n in KEYS]).grid(row=5, column=0, sticky="w")
+                    command=lambda: [KEYS[n]["entry"].config(show="" if show_k.get() else "•") for n in KEYS]).grid(row=7, column=0, sticky="w")
     for n in KEYS:
         check_key(n, True)
     root.after(700, poll_clip)
 
     def first_run():
-        if not cfg.get("first_run_done") and not cfg["api_key"]:
+        if not cfg.get("first_run_done") and not cfg["api_key"] and not cfg["deepgram_key"]:
             cfg["first_run_done"] = True; save_cfg(cfg)
-            if messagebox.askyesno(APP, "Selamat datang di Subtitle Rapat!\n\nSupaya terjemahan online jalan, perlu kunci gratis dari Groq "
-                                         "(sekali saja, ±2 menit).\n\nBuka halaman Groq sekarang? Setelah login dan klik 'Copy', "
-                                         "kuncinya akan terisi sendiri."):
-                start_watch("groq")
+            if messagebox.askyesno(APP, "Selamat datang di Subtitle Rapat!\n\nSupaya online jalan, perlu kunci gratis (sekali saja, ±2 menit "
+                                         "per layanan):\n1. Deepgram untuk mengenali suara\n2. Groq untuk menerjemahkan\n\n"
+                                         "Buka halaman Deepgram sekarang? Setelah login dan klik 'Copy', kuncinya akan terisi sendiri. "
+                                         "Setelah itu klik 'Ambil kunci otomatis' di baris Groq."):
+                start_watch("deepgram")
     root.after(800, first_run)
 
     lf2 = ttk.LabelFrame(root, text="Mode", padding=8); lf2.pack(fill="x", **pad)
@@ -1067,7 +1163,7 @@ def run_gui():
         if cfg["mode"] in ("offline", "hemat") and not offline_ready():
             messagebox.showinfo(APP, "Mode ini butuh model offline. Klik 'Unduh model offline' dulu (sekali saja), atau pilih mode Otomatis/Online.")
             return
-        has_key = bool(cfg["api_key"] or cfg["gemini_key"])
+        has_key = bool(cfg["api_key"] or cfg["gemini_key"] or cfg["deepgram_key"])
         if cfg["mode"] in ("online",) and not has_key:
             messagebox.showinfo(APP, "Isi kunci Groq atau Gemini dulu untuk mode online (klik 'Ambil kunci otomatis').")
             return
