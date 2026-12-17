@@ -1,0 +1,104 @@
+{
+ "ok": true,
+ "steps": [
+  "Mengunduh model pengenal suara (±480 MB)...",
+  "Mengunduh model penerjemah (±620 MB)...",
+  "Model offline siap.",
+  "Mendengarkan (offline)",
+  "Mendengarkan (offline)",
+  "Mendengarkan (offline)",
+  "Mendengarkan (offline)",
+  "Mendengarkan (offline)",
+  "Mendengarkan (offline)",
+  "Mendengarkan (offline)",
+  "Mendengarkan (offline)"
+ ],
+ "items": [
+  {
+   "file": "test_ja.wav",
+   "segments": 2,
+   "results": [
+    {
+     "lang": "ja",
+     "src": "来週の生産計画を確認しましょう。",
+     "romaji": "raishū no seisankeikaku wo kakuninshi mashō.",
+     "id": "Kita akan memeriksa rencana produksi minggu depan.",
+     "tr_online": false,
+     "engine": "offline"
+    },
+    {
+     "lang": "ja",
+     "src": "不良率はどのくらいですか",
+     "romaji": "furyōritsu hadonokuraidesuka",
+     "id": "Bagaimana tingkat negatifnya?",
+     "tr_online": false,
+     "engine": "offline"
+    }
+   ],
+   "sec": 6.3
+  },
+  {
+   "file": "test_id.wav",
+   "segments": 2,
+   "results": [
+    {
+     "lang": "id",
+     "src": "Untuk lain 510 sudah siap, Pak.",
+     "romaji": "",
+     "id": "Untuk lain 510 sudah siap, Pak.",
+     "engine": "offline"
+    },
+    {
+     "lang": "id",
+     "src": "Besok kita mulai produksi pagi",
+     "romaji": "",
+     "id": "Besok kita mulai produksi pagi",
+     "engine": "offline"
+    }
+   ],
+   "sec": 5.2
+  },
+  {
+   "file": "test_mix.wav",
+   "segments": 4,
+   "results": [
+    {
+     "lang": "ja",
+     "src": "来週の生産計画を確認しましょう。",
+     "romaji": "raishū no seisankeikaku wo kakuninshi mashō.",
+     "id": "Kita akan memeriksa rencana produksi minggu depan.",
+     "tr_online": false,
+     "engine": "offline"
+    },
+    {
+     "lang": "ja",
+     "src": "不良率はどのくらいですか",
+     "romaji": "furyōritsu hadonokuraidesuka",
+     "id": "Bagaimana tingkat negatifnya?",
+     "tr_online": false,
+     "engine": "offline"
+    },
+    {
+     "lang": "id",
+     "src": "Untuk lain 510 sudah siap, Pak.",
+     "romaji": "",
+     "id": "Untuk lain 510 sudah siap, Pak.",
+     "engine": "offline"
+    },
+    {
+     "lang": "id",
+     "src": "Besok kita mulai produksi pagi.",
+     "romaji": "",
+     "id": "Besok kita mulai produksi pagi.",
+     "engine": "offline"
+    }
+   ],
+   "sec": 11.0
+  }
+ ],
+ "romaji_test": "raishū no seisankeikaku wo kakuninshi mashō.",
+ "decide": [
+  "id",
+  "ja"
+ ]
+}
