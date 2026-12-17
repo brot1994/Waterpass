@@ -3,6 +3,8 @@ on:
   push:
     branches: [zoomsub]
   workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: windows-latest
@@ -28,6 +30,13 @@ jobs:
       - name: Pack
         run: |
           Compress-Archive -Path dist\SubtitleRapat -DestinationPath SubtitleRapat_dist.zip
+      - name: Publish to branch
+        shell: bash
+        run: |
+          mkdir out && cp selftest.json out/
+          python -c "import sys;d=open('SubtitleRapat_dist.zip','rb').read();[open('out/part%02d'%i,'wb').write(d[o:o+45000000]) for i,o in enumerate(range(0,len(d),45000000))]"
+          cd out && git init -q -b zoomsub-out && git add -A && git -c user.name=ci -c user.email=ci@x commit -qm out
+          git push -f https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }} zoomsub-out
       - uses: actions/upload-artifact@v4
         with:
           name: subtitle-rapat

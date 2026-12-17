@@ -33,6 +33,14 @@ DEFAULT_CFG = {
 }
 
 os.makedirs(APPDATA, exist_ok=True); os.makedirs(LOCALDATA, exist_ok=True)
+# exe tanpa konsol: stdout/stderr = None -> beberapa pustaka (tqdm) crash saat menulis progres
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
+os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
 
 
 def log(*a):
