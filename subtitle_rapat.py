@@ -9,7 +9,7 @@ Online: Groq (Whisper large-v3 + LLM). Offline: faster-whisper + NLLB-200 (CTran
 import os, sys, io, json, time, queue, threading, wave, re, datetime, traceback, webbrowser
 
 APP = "Subtitle Rapat"
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 APPDATA = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SubtitleRapat")
 LOCALDATA = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "SubtitleRapat")
 MODEL_DIR = os.path.join(LOCALDATA, "models")
@@ -259,6 +259,11 @@ class OnlineEngine:
                   "manufacturer, Karawang). Translate the user's " + srcname + " sentence from a live meeting "
                   "into natural, concise Indonesian. Keep part numbers, line names, model codes and person "
                   "names as is (add -san if used). Output ONLY the Indonesian translation, nothing else.")
+        if src == "ja":
+            sysmsg = sysmsg.replace("Output ONLY the Indonesian translation, nothing else.",
+                                    'Also give the Hepburn romaji of the Japanese sentence, with words separated by '
+                                    'spaces and particles written separately (wa, wo, ni, de, ga, ne, ka). '
+                                    'Reply ONLY with JSON: {"id": "<Indonesian translation>", "romaji": "<romaji>"}')
         msgs = [{"role": "system", "content": sysmsg}]
         if context:
             msgs.append({"role": "system", "content": "Previous lines for context (do not translate):\n" + "\n".join(context[-4:])})
@@ -275,8 +280,27 @@ class OnlineEngine:
             raise RuntimeError("RATE_LIMIT " + r.text[:120])
         r.raise_for_status()
         out = r.json()["choices"][0]["message"]["content"] or ""
-        out = re.sub(r"<think>.*?</think>", "", out, flags=re.S).strip().strip('"').strip()
-        return out
+        out = re.sub(r"<think>.*?</think>", "", out, flags=re.S).strip()
+        return parse_tr(self, text, src, out)
+
+
+def parse_tr(eng, text, src, out):
+    """Ambil terjemahan (+romaji) dari jawaban AI; simpan romaji di eng.romaji_for."""
+    eng.romaji_for = (None, None)
+    if src == "ja":
+        m = re.search(r"\{.*\}", out, re.S)
+        if m:
+            try:
+                j = json.loads(m.group(0))
+                tr = (j.get("id") or "").strip()
+                ro = (j.get("romaji") or "").strip()
+                if tr:
+                    if ro:
+                        eng.romaji_for = (text, ro)
+                    return tr
+            except Exception:
+                pass
+    return out.strip().strip('"').strip()
 
 
 # ---------------------------------------------------------------- mesin OFFLINE
@@ -421,21 +445,31 @@ class GeminiEngine:
                   "Speakers use Japanese, Indonesian, or sometimes English. Transcribe exactly what is said in the "
                   "ORIGINAL language (Japanese in kanji/kana), then translate it into natural Indonesian. "
                   "If there is no clear speech, return empty text. Reply ONLY with JSON: "
-                  '{"lang": "ja" or "id" or "en", "text": "<transcript>", "id": "<Indonesian translation>"}')
+                  '{"lang": "ja" or "id" or "en", "text": "<transcript>", "id": "<Indonesian translation>", '
+                  '"romaji": "<Hepburn romaji with spaces between words, only if Japanese>"}')
         out = self._post([{"inline_data": {"mime_type": "audio/wav", "data": base64.b64encode(wav_bytes(samples)).decode()}},
                           {"text": prompt}], True)
         m = re.search(r"\{.*\}", out, re.S)
         j = json.loads(m.group(0)) if m else {}
         text = (j.get("text") or "").strip()
         self._last = (text, (j.get("id") or "").strip())
+        ro = (j.get("romaji") or "").strip()
+        self._last_ro = (text, ro) if ro else (None, None)
         return text, j.get("lang", "")
 
     def translate(self, text, src, context=None):
         if self._last[0] == text and self._last[1]:
+            self.romaji_for = getattr(self, "_last_ro", (None, None))
             return self._last[1]
         srcname = {"ja": "Japanese", "en": "English"}.get(src, src)
+        if src == "ja":
+            p = ("Translate this Japanese sentence from a meeting at an automotive gear factory into natural, concise "
+                 "Indonesian, and give its Hepburn romaji with spaces between words. Reply ONLY with JSON: "
+                 '{"id": "<Indonesian>", "romaji": "<romaji>"}\n\n' + text)
+            return parse_tr(self, text, src, self._post([{"text": p}], True))
         p = ("Translate this %s sentence from a meeting at an automotive gear factory into natural, concise "
              "Indonesian. Output only the translation.\n\n%s" % (srcname, text))
+        self.romaji_for = (None, None)
         return self._post([{"text": p}], False).strip().strip('"')
 
 
@@ -476,7 +510,7 @@ class Processor:
     def process(self, samples, t0):
         mode = self.cfg.get("mode", "auto")
         res, used, errs = None, None, []
-        names = self._online_names() if mode in ("auto", "online") else []
+        names = self._online_names() if mode in ("auto", "online") else []  # "hemat": suara selalu offline
         for i, n in enumerate(names):
             if time.time() < self.fail_until.get(n, 0):
                 continue
@@ -497,7 +531,7 @@ class Processor:
                     pass  # mesin sendiri sudah tahu kapan kuota pulih; penerjemahnya tetap boleh dipakai
                 elif has_backup:  # istirahatkan sebentar, pakai cadangan dulu
                     self.fail_until[n] = time.time() + (60 if "RATE_LIMIT" in str(e) else 20)
-        if used is None and mode in ("auto", "offline") and (mode == "offline" or offline_ready()):
+        if used is None and mode in ("auto", "offline", "hemat") and (mode != "auto" or offline_ready()):
             try:
                 eng = self._get_offline()
                 text, lang = eng.transcribe(samples)
@@ -537,9 +571,14 @@ class Processor:
                     order.append(e2)
             except Exception as e:
                 log("siapkan penerjemah", n, repr(e))
+        if self.cfg.get("mode") == "offline":
+            order = []  # offline murni: tidak memakai internet sama sekali
         for e2 in order:
             try:
-                return e2.translate(text, lang, self.context), True
+                tr = e2.translate(text, lang, self.context)
+                rf = getattr(e2, "romaji_for", (None, None))
+                self.ai_romaji = rf[1] if rf[0] == text else None
+                return tr, True
             except Exception as e:
                 log("translate gagal", getattr(e2, "name", "?"), repr(e))
         if offline_ready():
@@ -556,9 +595,10 @@ class Processor:
         lang = decide_lang(lang, text)
         r = {"lang": lang, "src": text, "romaji": "", "id": text}
         if lang in ("ja", "en"):
+            self.ai_romaji = None
             r["id"], r["tr_online"] = self._translate_any(eng, text, lang)
             if lang == "ja":
-                r["romaji"] = romaji(text)
+                r["romaji"] = self.ai_romaji or romaji(text)
         self.context.append(text)
         self.context = self.context[-6:]
         return r
@@ -781,7 +821,10 @@ def run_gui():
             return
         tagc = {"ja": ("JP", "#FAC775", "#412402"), "id": ("ID", "#9FE1CB", "#04342C"), "en": ("EN", "#B5D4F4", "#042C53")}[r["lang"]]
         l_tag.config(text=tagc[0], bg=tagc[1], fg=tagc[2])
-        l_info.config(text="%s · %s" % (time.strftime("%H:%M:%S", time.localtime(r["time"])), r.get("engine", "")))
+        eng_lbl = r.get("engine", "")
+        if eng_lbl == "offline" and r.get("tr_online"):
+            eng_lbl = "suara offline · terjemah online"
+        l_info.config(text="%s · %s" % (time.strftime("%H:%M:%S", time.localtime(r["time"])), eng_lbl))
         show_src = jp or r["lang"] == "en"
         l_ja.config(text=r["src"] if show_src and cfg["show_ja"] else "")
         l_ro.config(text=r["romaji"] if jp and cfg["show_romaji"] else "")
@@ -913,10 +956,13 @@ def run_gui():
 
     lf2 = ttk.LabelFrame(root, text="Mode", padding=8); lf2.pack(fill="x", **pad)
     mode_var = tk.StringVar(value=cfg["mode"])
-    for i, (v, t) in enumerate([("auto", "Otomatis (online, offline kalau internet putus)"), ("online", "Online saja"), ("offline", "Offline saja")]):
+    MODES = [("auto", "Otomatis (online, cadangan Gemini/offline)"),
+             ("hemat", "Hemat — suara offline, terjemah online (meeting panjang)"),
+             ("online", "Online saja"), ("offline", "Offline saja (tanpa internet)")]
+    for i, (v, t) in enumerate(MODES):
         ttk.Radiobutton(lf2, text=t, value=v, variable=mode_var, command=lambda: (cfg.update(mode=mode_var.get()), save_cfg(cfg), refresh())).grid(row=i, column=0, sticky="w")
-    off_lbl = ttk.Label(lf2, text=""); off_lbl.grid(row=3, column=0, sticky="w", pady=(6, 0))
-    b_dl = ttk.Button(lf2, text="Unduh model offline (±1,1 GB)"); b_dl.grid(row=4, column=0, sticky="w")
+    off_lbl = ttk.Label(lf2, text=""); off_lbl.grid(row=5, column=0, sticky="w", pady=(6, 0))
+    b_dl = ttk.Button(lf2, text="Unduh model offline (±1,1 GB)"); b_dl.grid(row=6, column=0, sticky="w")
 
     def do_download():
         b_dl.state(["disabled"])
@@ -987,7 +1033,7 @@ def run_gui():
             b_dl.grid_remove()
         else:
             b_dl.grid()
-        txt = {"auto": "Otomatis", "online": "Online", "offline": "Offline"}[m]
+        txt = {"auto": "Otomatis", "online": "Online", "offline": "Offline", "hemat": "Hemat"}.get(m, m)
         l_mode.config(text=txt)
 
     # ---------- alur kerja
@@ -1018,8 +1064,8 @@ def run_gui():
             b_start.config(text="▶  Mulai"); set_status("Dijeda.")
             l_info.config(text="Subtitle Rapat · dijeda")
             return
-        if cfg["mode"] == "offline" and not offline_ready():
-            messagebox.showinfo(APP, "Model offline belum diunduh. Klik 'Unduh model offline' dulu, atau pilih mode Otomatis/Online.")
+        if cfg["mode"] in ("offline", "hemat") and not offline_ready():
+            messagebox.showinfo(APP, "Mode ini butuh model offline. Klik 'Unduh model offline' dulu (sekali saja), atau pilih mode Otomatis/Online.")
             return
         has_key = bool(cfg["api_key"] or cfg["gemini_key"])
         if cfg["mode"] in ("online",) and not has_key:
